@@ -142,12 +142,17 @@ int main(int argc, char** argv) {
         fprintf(stderr, "[bug] pos rewound into prefill range (pos=%d < n_prompt-1=%d)\n",
                 pos, n_prompt - 1);
     }
-    float* logits = llm_forward_at(&T, token, pos, abspos);
     slot_abs[pos] = abspos;
     int next;
     // --replay-by-pos reproduces the pre-fix indexing (physical slot instead of
     // absolute position), which re-enters prompt replay after a slide.
     int replay_idx = replay_by_pos ? pos : abspos;
+    float* logits = nullptr;
+    if (replay_idx < n_prompt - 1) {
+      llm_prefill_at(&T, token, pos, abspos);   // mirrors firmware: no classifier
+    } else {
+      logits = llm_forward_at(&T, token, pos, abspos);
+    }
     if (replay_idx < n_prompt - 1) {
       if (n_slides > 0)
         fprintf(stderr, "[bug] re-emitting prompt token idx=%d after slide\n", replay_idx + 1);

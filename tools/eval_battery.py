@@ -69,8 +69,10 @@ def deflects(reply):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", action="append", required=True,
-                    metavar="NAME=model.bin,tok.bin",
-                    help="repeatable; each is run over the whole battery")
+                    metavar="NAME=model.bin,tok.bin[,tag]",
+                    help="repeatable; each is run over the whole battery. A tag "
+                         "(e.g. 'calm') formats prompts for the desk pet model: "
+                         "'User: q\\nBot calm:'")
     ap.add_argument("--prompts", default=str(ROOT / "tools/eval_prompts.txt"))
     ap.add_argument("--host-bin", default="/tmp/llm_host_eval")
     ap.add_argument("--seed", type=int, default=42)
@@ -82,20 +84,22 @@ def main():
     models = []
     for spec in args.model:
         name, files = spec.split("=", 1)
-        mbin, tbin = files.split(",")
-        models.append((name, Path(mbin), Path(tbin)))
+        parts = files.split(",")
+        mbin, tbin = parts[0], parts[1]
+        tag = (" " + parts[2]) if len(parts) > 2 else ""
+        models.append((name, Path(mbin), Path(tbin), tag))
 
     rows = load_prompts(Path(args.prompts))
     scores = {name: {"fact": [0, 0], "idk": [0, 0], "chat": [0, 0]}
-              for name, _, _ in models}
+              for name, _, _, _ in models}
 
     for typ, text, expect in rows:
-        if typ in ("chat", "fact", "idk"):
-            prompt = f"User: {text}\\nBot:"
-        else:
-            prompt = text
         print(f"\n=== [{typ}] {text}" + (f"  (expect: {', '.join(expect)})" if expect else ""))
-        for name, mbin, tbin in models:
+        for name, mbin, tbin, tag in models:
+            if typ in ("chat", "fact", "idk"):
+                prompt = f"User: {text}\\nBot{tag}:"
+            else:
+                prompt = text.replace("\\nBot:", f"\\nBot{tag}:")
             greedy = run_host(host, mbin, tbin, prompt, 0.0, 1.0, args.seed)
             sampled = run_host(host, mbin, tbin, prompt, 0.8, 0.9, args.seed)
             verdict = ""
@@ -119,7 +123,7 @@ def main():
 
     print("\n===== summary (scored on greedy runs) =====")
     print(f"{'model':>10}  {'facts':>10}  {'idk-hard':>10}  {'no-over-refusal':>16}")
-    for name, _, _ in models:
+    for name, _, _, _ in models:
         s = scores[name]
         def pct(k):
             got, tot = s[k]

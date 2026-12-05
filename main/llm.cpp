@@ -315,7 +315,7 @@ static void softmax(float* x, int size) {
 // ============================================================================
 //  Forward pass — LLaMA (RMSNorm, RoPE, SwiGLU)
 // ============================================================================
-static float* forward_llama(Transformer* T, int token, int pos) {
+static float* forward_llama(Transformer* T, int token, int pos, bool want_logits) {
   Config* p = &T->config;
   RunState* s = &T->state;
   int dim        = p->dim;
@@ -409,6 +409,8 @@ static float* forward_llama(Transformer* T, int token, int pos) {
     for (int i = 0; i < dim; i++) s->x[i] += s->xb[i];
   }
 
+  if (!want_logits) { taskYIELD(); return nullptr; }   // prefill: KV write only
+
   rmsnorm(s->x, s->x, T->rms_final, dim);
 
   // ---- classifier: one big Q4 matmul producing 32K logits ----
@@ -426,7 +428,8 @@ static float* forward_llama(Transformer* T, int token, int pos) {
 //  of 256 >= kv_seq_len, so they degenerate to global causal attention; and
 //  GPT-Neo famously does NOT scale attention scores by 1/sqrt(head_size).
 // ============================================================================
-static float* forward_gptneo(Transformer* T, int token, int pos, int abspos) {
+static float* forward_gptneo(Transformer* T, int token, int pos, int abspos,
+                             bool want_logits) {
   Config* p = &T->config;
   RunState* s = &T->state;
   int dim        = p->dim;
@@ -543,6 +546,11 @@ static float* forward_gptneo(Transformer* T, int token, int pos, int abspos) {
     }
   }
 
+  // Prefill: this position's K/V are cached, which is all later tokens need.
+  // The final norm and the vocab-wide classifier (~1/3 of the per-token flash
+  // read for the 8M model) only matter for the token we actually sample.
+  if (!want_logits) { taskYIELD(); return nullptr; }
+
   layernorm(s->x, s->x, T->rms_final, T->ln_final_b, dim);
 
   // ---- classifier: tied to the (pruned) token embedding ----
@@ -554,8 +562,15 @@ static float* forward_gptneo(Transformer* T, int token, int pos, int abspos) {
 
 float* llm_forward_at(Transformer* T, int token, int write_slot, int abspos) {
   return (T->config.arch == ARCH_GPTNEO)
-             ? forward_gptneo(T, token, write_slot, abspos)
-             : forward_llama(T, token, write_slot);   // RoPE rotates on write_slot
+             ? forward_gptneo(T, token, write_slot, abspos, true)
+             : forward_llama(T, token, write_slot, true);   // RoPE rotates on write_slot
+}
+
+void llm_prefill_at(Transformer* T, int token, int write_slot, int abspos) {
+  if (T->config.arch == ARCH_GPTNEO)
+    forward_gptneo(T, token, write_slot, abspos, false);
+  else
+    forward_llama(T, token, write_slot, false);
 }
 
 float* llm_forward(Transformer* T, int token, int pos) {

@@ -31,5 +31,5 @@ for f in main/model_data.cpp main/tok_data.cpp; do   # the exact embedded model
   [ "$o" -nt "$f" ] || clang++ -std=c++17 -O0 -c "$f" -o "$o"
   objs="$objs $o"
 done
-$CXX tools/sim/sim.cpp main/ui.cpp main/llm.cpp $objs $SDL_LIBS -o "$OUT/sim"
+$CXX tools/sim/sim.cpp main/ui.cpp main/llm.cpp main/pet/events.cpp main/pet/json.cpp main/pet/pack.cpp main/pet/mood.cpp tools/host/hal_stub.cpp $objs $SDL_LIBS -o "$OUT/sim"
 echo "built $OUT/sim"

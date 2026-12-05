@@ -24,6 +24,9 @@ public:
   void onBackspace();
   std::string takeInput();
   void appendUser(const std::string& s);
+  // A dim "* shaken *" line before a reply the pet starts by itself.
+  void appendEvent(const std::string& s);
+  bool inputEmpty() const { return input_.empty(); }
   void beginBotReply();
   void appendBot(const char* piece);
   void endBotReply(int tokens, float tok_per_s, int prompt_tokens, uint32_t prompt_ms);

@@ -1,0 +1,31 @@
+# Scripted conversation for run.sh. Lines: a typed message, or
+#   /new  /mode N  /max N  /tag <mood> [event]  /ev <mood> <event> (event-only turn)
+Hi! How are you?
+/ev curious held
+/tag happy held
+I just got a new puppy!
+/tag happy
+He is small and brown.
+What should I name him?
+/new
+/tag sad
+I feel a bit sad today.
+/ev sleepy alone
+My friend moved away.
+Thank you.
+/new
+/tag calm
+What color is the sky?
+What does a cow say?
+/ev confused shaken
+/ev scared loud
+/mode 1
+a brave little cat
+/mode 0
+What is the opposite of hot?
+Do you like cats?
+/max 5
+Tell me about your day.
+/max -1
+/ev happy back
+Hello again!

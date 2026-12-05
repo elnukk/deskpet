@@ -1,0 +1,77 @@
+{
+  "$schema": "../pack.schema.json",
+  "schema": 1,
+  "id": "newborn",
+  "name": "Newborn",
+  "version": "0.2.0",
+  "description": "The default pet: just hatched, curious about everything, startles easily, gets sleepy when left alone and lights up when you come back.",
+  "authors": ["Cardputer Pet contributors"],
+  "license": "CC0-1.0",
+
+  "settings": {
+    "mood_min_s": 3,
+    "speak_cooldown_s": 20,
+    "event_word_s": 30
+  },
+
+  "drives": {
+    "energy":    { "start": 0.7, "baseline": 0.6, "half_life_s": 1800 },
+    "joy":       { "start": 0.6, "baseline": 0.5, "half_life_s": 900 },
+    "alarm":     { "start": 0.0, "baseline": 0.0, "half_life_s": 15 },
+    "curiosity": { "start": 0.3, "baseline": 0.3, "half_life_s": 40 },
+    "dizzy":     { "start": 0.0, "baseline": 0.0, "half_life_s": 8 },
+    "social":    { "start": 0.6, "baseline": 0.0, "half_life_s": 1800 },
+    "pride":     { "start": 0.0, "baseline": 0.0, "half_life_s": 30 }
+  },
+
+  "moods": [
+    { "name": "scared",   "face": "scared",    "chirp": "alarm",    "when": { "alarm": [0.75, 1] } },
+    { "name": "confused", "face": "dizzy",                          "when": { "dizzy": [0.5, 1] } },
+    { "name": "silly",    "face": "happy",     "chirp": "purr",     "when": { "dizzy": [0.2, 0.5], "joy": [0.6, 1] } },
+    { "name": "annoyed",  "face": "angry",     "chirp": "hmm",      "when": { "energy": [0, 0.35], "alarm": [0.3, 0.75] } },
+    { "name": "shy",      "face": "love",                           "when": { "alarm": [0.3, 0.75] } },
+    { "name": "sleepy",   "face": "sleepy",    "chirp": "sleepy",   "when": { "energy": [0, 0.25] } },
+    { "name": "lonely",   "face": "sad",       "chirp": "sad",      "when": { "social": [0, 0.2] } },
+    { "name": "proud",    "face": "happy",     "chirp": "happy",    "when": { "pride": [0.6, 1] } },
+    { "name": "excited",  "face": "happy",     "chirp": "happy",    "when": { "joy": [0.7, 1], "curiosity": [0.65, 1] } },
+    { "name": "happy",    "face": "happy",     "chirp": "happy",    "when": { "joy": [0.7, 1] } },
+    { "name": "curious",  "face": "curious",   "chirp": "question", "when": { "curiosity": [0.65, 1] } },
+    { "name": "bored",    "face": "neutral",   "chirp": "hmm",      "when": { "curiosity": [0, 0.15], "energy": [0.4, 1] } },
+    { "name": "sad",      "face": "sad",       "chirp": "sad",      "when": { "joy": [0, 0.25] } },
+    { "name": "calm",     "face": "neutral" }
+  ],
+
+  "reactions": {
+    "picked_up":     { "drives": { "alarm": 0.3, "curiosity": 0.3, "energy": 0.1, "social": 0.1 },
+                       "face": "surprised", "face_s": 1.2, "chirp": "question",
+                       "word": "held", "speak": 0.5 },
+    "put_down":      { "drives": { "alarm": -0.2 },
+                       "word": "down", "speak": 0.2 },
+    "tilted":        { "drives": { "curiosity": 0.2 },
+                       "face": "curious", "face_s": 1.0, "chirp": "hmm",
+                       "word": "tilted", "speak": 0.3 },
+    "shaken":        { "drives": { "dizzy": 0.8, "alarm": 0.4, "joy": -0.1, "energy": 0.1 },
+                       "face": "dizzy", "face_s": 2.0, "chirp": "surprised",
+                       "word": "shaken", "speak": 0.8 },
+    "bumped":        { "drives": { "alarm": 0.5 },
+                       "face": "surprised", "face_s": 1.0, "chirp": "surprised",
+                       "word": "bumped", "speak": 0.4 },
+    "loud_noise":    { "drives": { "alarm": 0.8, "joy": -0.05 },
+                       "face": "scared", "face_s": 1.5, "chirp": "alarm",
+                       "word": "loud", "speak": 0.5 },
+    "clap":          { "drives": { "curiosity": 0.3, "joy": 0.1, "pride": 0.7, "social": 0.05 },
+                       "face": "surprised", "face_s": 0.8, "chirp": "happy",
+                       "word": "applause", "speak": 0.3 },
+    "typed_message": { "drives": { "joy": 0.05, "curiosity": 0.05, "energy": 0.05, "social": 0.15 } },
+    "still_for:5":   { "drives": { "energy": -0.1, "curiosity": -0.2 } },
+    "still_for:30":  { "drives": { "energy": -0.4, "joy": -0.15 },
+                       "word": "alone", "speak": 0.3 },
+    "quiet_for:30":  { "drives": { "energy": -0.15 } },
+    "user_returned": { "drives": { "joy": 0.4, "energy": 0.3, "curiosity": 0.3, "social": 0.5 },
+                       "face": "love", "face_s": 2.0, "chirp": "happy",
+                       "word": "back", "speak": 0.9 },
+    "low_battery":   { "drives": { "energy": -0.5 },
+                       "face": "sleepy", "face_s": 2.0, "chirp": "sad",
+                       "word": "hungry", "speak": 1.0 }
+  }
+}

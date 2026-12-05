@@ -1,0 +1,28 @@
+{
+  "_comment": "Mood names and event words the model is trained on (tools/build_pet_data.py). Packs should only use these: the model has never seen any other word in the prompt tag. Every word is 1 token after a space.",
+  "moods": ["calm", "happy", "sad", "sleepy", "scared", "curious", "confused", "annoyed",
+            "excited", "bored", "lonely", "silly", "shy", "proud", "cozy"],
+  "events": {
+    "held": "picked_up",
+    "down": "put_down",
+    "tilted": "tilted",
+    "shaken": "shaken",
+    "bumped": "bumped",
+    "loud": "loud_noise",
+    "applause": "clap",
+    "alone": "still_for:30",
+    "quiet": "quiet_for:30",
+    "back": "user_returned",
+    "hungry": "low_battery",
+    "dark": "lights_off (light sensor, planned)",
+    "bright": "lights_on (light sensor, planned)",
+    "night": "dark_for (light sensor, planned)",
+    "morning": "light after a long dark (light sensor, planned)",
+    "close": "near (IR sensor, planned)",
+    "away": "left (IR sensor, planned)",
+    "home": "docked (reed switch, planned)",
+    "bed": "docked while dark: goodnight (reed switch + light, planned)",
+    "magnet": "magnet near (hall sensor, optional)",
+    "found": "magnet found (hall sensor game, optional)"
+  }
+}

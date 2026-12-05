@@ -383,6 +383,14 @@ void ChatUI::appendUser(const std::string& s) {
   writeText(s.c_str(), C_TEXT);
   newline();
 }
+void ChatUI::appendEvent(const std::string& s) {
+  snapToLive();
+  cursor_x_ = MARGIN;
+  writeText("* ", C_DIM);
+  writeText(s.c_str(), C_DIM);
+  writeText(" *", C_DIM);
+  newline();
+}
 void ChatUI::beginBotReply() { in_bot_ = true; cursor_x_ = MARGIN; }
 void ChatUI::appendBot(const char* piece) { writeText(piece, C_BOT); }
 void ChatUI::endBotReply(int tokens, float tok_per_s, int prompt_tokens, uint32_t prompt_ms) {

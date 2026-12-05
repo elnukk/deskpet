@@ -30,7 +30,8 @@ def main():
 
     from transformers import GPTNeoForCausalLM, GPT2TokenizerFast
 
-    device = "mps" if torch.backends.mps.is_available() else "cpu"
+    device = ("cuda" if torch.cuda.is_available() else
+              "mps" if torch.backends.mps.is_available() else "cpu")
     results = []
     for mdir in args.model_dir:
         tokenizer = GPT2TokenizerFast.from_pretrained(mdir)

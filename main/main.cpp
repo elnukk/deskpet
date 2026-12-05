@@ -13,6 +13,7 @@
 
 #include <M5Unified.h>
 #include <esp_random.h>
+#include <esp_heap_caps.h>
 #include <string>
 #include <math.h>
 #include <string.h>
@@ -21,6 +22,10 @@
 #include "llm.h"
 #include "ui.h"
 #include "port.h"
+#include "hal.h"
+#include "pet/events.h"
+#include "pet/mood.h"
+#include "pet/pack.h"
 
 // Symbols defined by the generated model_data.cpp and tok_data.cpp (produced
 // by tools/convert_tinystories_instruct.py). They land in the .rodata section,
@@ -149,26 +154,47 @@ static void adjustSetting(int dir) {
 
 // ---------- Chat history (chat mode only) ----------
 //
-// The fine-tune's format is "User: <u>\nBot: <b><|endoftext|>\nUser: ..." —
-// we rebuild exactly that token stream every turn, inserting eos_id between
-// exchanges by hand (the EOS string isn't reachable through BPE merges).
+// Same format as training (finetune_chat.py); eos_id is inserted by hand:
+//   User: <u>\nBot happy: <b><eos>\nBot confused shaken: <b2><eos>\nUser: ...
 static constexpr int HIST_MAX = 4;
-static std::string hist_user[HIST_MAX], hist_bot[HIST_MAX];
+static std::string hist_user[HIST_MAX], hist_tag[HIST_MAX], hist_bot[HIST_MAX];
 static int         hist_n = 0;
 
-static void historyPush(const std::string& u, const std::string& b) {
+// Empty u = the pet speaks up by itself.
+static std::string turnPrompt(const std::string& u, const std::string& tag) {
+  return (u.empty() ? std::string() : "User: " + u + "\n") + "Bot" + tag + ":";
+}
+
+static void historyPush(const std::string& u, const std::string& tag, const std::string& b) {
   if (hist_n == HIST_MAX) {
-    for (int i = 1; i < HIST_MAX; i++) { hist_user[i-1] = hist_user[i]; hist_bot[i-1] = hist_bot[i]; }
+    for (int i = 1; i < HIST_MAX; i++) {
+      hist_user[i-1] = hist_user[i]; hist_tag[i-1] = hist_tag[i]; hist_bot[i-1] = hist_bot[i];
+    }
     hist_n--;
   }
   hist_user[hist_n] = u;
+  hist_tag[hist_n]  = tag;
   hist_bot[hist_n]  = b;
   hist_n++;
 }
 
+// ---------- Cross-turn KV reuse (chat mode only) ----------
+// After a reply that ended on EOS the cache already holds the history, so the
+// next turn forwards only the new tail. Anything that breaks "cache == prefix
+// of the rebuilt prompt" (slide, cut-off reply, /new, trimming) rebuilds.
+#ifndef KV_REUSE
+#define KV_REUSE 1
+#endif
+static int* ctx_tokens = nullptr;  // token in each cache slot
+static int  ctx_len    = 0;        // reusable slots
+static int  ctx_exch   = 0;        // exchanges in them
+
+static void ctxInvalidate() { ctx_len = 0; ctx_exch = 0; }
+
 static void historyClear() {
-  for (int i = 0; i < HIST_MAX; i++) { hist_user[i] = ""; hist_bot[i] = ""; }
+  for (int i = 0; i < HIST_MAX; i++) { hist_user[i] = ""; hist_tag[i] = ""; hist_bot[i] = ""; }
   hist_n = 0;
+  ctxInvalidate();
 }
 
 static void leaveSettings() {
@@ -188,12 +214,15 @@ struct GenState {
   int abspos = 0;          // absolute sequence position (feeds the wpe table);
                            // climbs even after the window slides pos back down
   int* prompt_tokens = nullptr;
+  int start = 0;           // >0 = KV reuse
   uint32_t t_start_ms = 0;
   uint32_t t_gen_ms = 0;   // when prefill ended and the first reply token was sampled
   int tokens_out = 0;
   int gen_steps = 0;       // sampled forwards, including the one that yields EOS
-  std::string user_text;   // chat mode: pending exchange for the history
+  std::string user_text;   // "" = event turn
+  std::string tag;         // " happy held"
   std::string bot_text;
+  int max_out = -1;        // -1 = settings.max_reply
   bool pending_nl = false; // hold back a lone "\n" until we know what follows
   bool slid       = false; // true once the context window has slid at least once
 } gen;
@@ -227,6 +256,8 @@ static void initModel() {
   // from the cache llm.cpp indexes.
   KV_SEQ_LEN   = transformer.kv_seq_len;
   MAX_REPLY_CAP = transformer.config.seq_len;
+  ctx_tokens = (int*) malloc(sizeof(int) * KV_SEQ_LEN);
+  if (!ctx_tokens) ui.fatal("OOM (ctx tokens)");
   ui.statusf("Tokenizer (%u KB)...", (unsigned)(TOKENIZER_DATA_LEN / 1024));
   if (!llm_tokenizer_from_memory(&tokenizer, TOKENIZER_DATA, TOKENIZER_DATA_LEN,
                                  transformer.config.vocab_size)) {
@@ -264,9 +295,10 @@ static bool appendSegment(const std::string& text, int cap, int* n) {
   return ok;
 }
 
-static void beginGeneration(const std::string& user_text) {
+static void beginGeneration(const std::string& user_text, const std::string& tag = " calm",
+                            int max_out = -1) {
   // Prompt shapes (chat/story match the two training formats):
-  //   chat : User: <u1>\nBot: <b1><eos>\nUser: <u2>\nBot:
+  //   chat : User: <u1>\nBot calm: <b1><eos>\nBot happy held: <b2><eos>\nUser: <u3>\nBot happy:
   //   story: Summary: <text>\nStory:
   //   raw  : <text>
   const bool neo = (tokenizer.style == ARCH_GPTNEO);
@@ -284,15 +316,42 @@ static void beginGeneration(const std::string& user_text) {
   if (!gen.prompt_tokens) { ui.appendBot("[OOM]\n"); return; }
 
   int n = 0;
-  if (mode == M_CHAT) {
+  int start = 0;
+  bool reused = false;
+  if (KV_REUSE && mode == M_CHAT && ctx_len > 0 && ctx_exch == hist_n) {
+    int tail[2] = {0, 0}, tail_n = 0;
+    llm_encode(&tokenizer, "\n", 0, 0, tail, &tail_n);
+    std::string seg = turnPrompt(user_text, tag);
+    int* seg_t = (int*) malloc(sizeof(int) * (seg.length() + 8));
+    int  seg_n = 0;
+    if (seg_t) llm_encode(&tokenizer, seg.c_str(), 0, 0, seg_t, &seg_n);
+    // Reuse only when the rebuild would keep all of history.
+    if (seg_t && tail_n == 1 && ctx_len + 2 + seg_n <= budget) {
+      memcpy(gen.prompt_tokens, ctx_tokens, ctx_len * sizeof(int));
+      n = ctx_len;
+      gen.prompt_tokens[n++] = tokenizer.eos_id;
+      gen.prompt_tokens[n++] = tail[0];
+      memcpy(gen.prompt_tokens + n, seg_t, seg_n * sizeof(int));
+      n += seg_n;
+      start = ctx_len;
+      reused = true;
+    }
+    free(seg_t);
+  }
+  int exch_in_ctx = reused ? ctx_exch : 0;
+  ctxInvalidate();
+
+  if (reused) {
+    // prompt already assembled above
+  } else if (mode == M_CHAT) {
     // Encode each candidate segment once; include newest exchanges first
     // until the budget is full, then emit oldest -> newest.
     int* seg_toks[HIST_MAX + 1];
     int  seg_len[HIST_MAX + 1];
     std::string segs[HIST_MAX + 1];
     for (int i = 0; i < hist_n; i++)
-      segs[i] = "User: " + hist_user[i] + "\nBot:" + hist_bot[i];
-    segs[hist_n] = "User: " + user_text + "\nBot:";
+      segs[i] = turnPrompt(hist_user[i], hist_tag[i]) + hist_bot[i];
+    segs[hist_n] = turnPrompt(user_text, tag);
 
     int total = 0;
     for (int i = 0; i <= hist_n; i++) {
@@ -308,6 +367,7 @@ static void beginGeneration(const std::string& user_text) {
       first--;
     }
     if (total <= budget) {
+      exch_in_ctx = hist_n - first;
       for (int i = first; i < hist_n; i++) {
         memcpy(gen.prompt_tokens + n, seg_toks[i], seg_len[i] * sizeof(int));
         n += seg_len[i];
@@ -317,13 +377,13 @@ static void beginGeneration(const std::string& user_text) {
       memcpy(gen.prompt_tokens + n, seg_toks[hist_n], seg_len[hist_n] * sizeof(int));
       n += seg_len[hist_n];
     } else {
-      // Current message alone overflows: truncate it and re-add "\nBot:".
-      n = (budget - 4 < seg_len[hist_n]) ? budget - 4 : seg_len[hist_n];
+      // Current message alone overflows: truncate it and re-add "\nBot<tag>:".
+      exch_in_ctx = -1;
+      n = (budget - 8 < seg_len[hist_n]) ? budget - 8 : seg_len[hist_n];
       memcpy(gen.prompt_tokens, seg_toks[hist_n], n * sizeof(int));
-      appendSegment("\nBot:", budget + 8, &n);
+      appendSegment("\nBot" + tag + ":", budget + 8, &n);
     }
     for (int i = 0; i <= hist_n; i++) free(seg_toks[i]);
-    gen.user_text = user_text;
   } else if (mode == M_STORY) {
     if (!appendSegment("Summary: " + user_text + "\nStory:", budget, &n)) {
       n = 0;
@@ -340,12 +400,17 @@ static void beginGeneration(const std::string& user_text) {
       if (n > budget) n = budget;
     }
   }
-  gen.n_prompt = n;
+  gen.n_prompt  = n;
+  gen.user_text = user_text;
+  gen.tag       = tag;
+  gen.max_out   = max_out;
 
   if (gen.n_prompt < 1) { ui.appendBot("[empty]\n"); return; }
-  gen.token       = gen.prompt_tokens[0];
-  gen.pos         = 0;
-  gen.abspos      = 0;
+  ctx_exch        = exch_in_ctx;
+  gen.start       = start;
+  gen.token       = gen.prompt_tokens[start];
+  gen.pos         = start;
+  gen.abspos      = start;
   gen.next        = 0;
   gen.active      = true;
   gen.t_start_ms  = millis();
@@ -361,17 +426,26 @@ static void beginGeneration(const std::string& user_text) {
 // `hit_pos_limit` distinguishes "ran out of position embeddings" (a hard stop
 // mid-sentence) from a normal EOS/length finish, so a truncated reply doesn't
 // read as a sliding artifact.
-static void finishReply(bool hit_pos_limit = false) {
+// Only a clean EOS leaves the cache reusable.
+static void finishReply(bool hit_pos_limit = false, bool clean_eos = false) {
   gen.active = false;
   bool was_slid = gen.slid;
-  if (settings.mode == M_CHAT && tokenizer.style == ARCH_GPTNEO && gen.bot_text.length())
-    historyPush(gen.user_text, gen.bot_text);
+  bool chat = settings.mode == M_CHAT && tokenizer.style == ARCH_GPTNEO;
+  if (chat && gen.bot_text.length())
+    historyPush(gen.user_text, gen.tag, gen.bot_text);
+  if (chat && clean_eos && !was_slid && !gen.pending_nl && gen.bot_text.length() &&
+      ctx_exch + 1 == hist_n) {
+    ctx_len  = gen.pos + 1;
+    ctx_exch = hist_n;
+  } else {
+    ctxInvalidate();
+  }
   // Speed is reported for generation only: reading the prompt (the whole chat
   // history, one forward per token) is shown separately, otherwise a short
   // reply after a long history reads as <1 t/s.
   uint32_t gen_ms = millis() - gen.t_gen_ms;
   ui.endBotReply(gen.tokens_out, gen_ms ? gen.gen_steps * 1000.0f / gen_ms : 0.0f,
-                 gen.n_prompt, gen.t_gen_ms - gen.t_start_ms);
+                 gen.n_prompt - gen.start, gen.t_gen_ms - gen.t_start_ms);
   if (hit_pos_limit)
     ui.statusf("%d tokens - context limit reached, /new resets", gen.tokens_out);
   else if (was_slid)
@@ -379,7 +453,8 @@ static void finishReply(bool hit_pos_limit = false) {
 }
 
 static void stepGeneration() {
-  if (settings.max_reply >= 0 && gen.tokens_out >= settings.max_reply) {
+  int cap = gen.max_out >= 0 ? gen.max_out : settings.max_reply;
+  if (cap >= 0 && gen.tokens_out >= cap) {
     finishReply();
     return;
   }
@@ -413,22 +488,24 @@ static void stepGeneration() {
     gen.slid = true;
   }
   if (gen.abspos == gen.n_prompt - 1) gen.t_gen_ms = millis();   // prefill done
-  float* logits = llm_forward_at(&transformer, gen.token, gen.pos, gen.abspos);
-
+  ctx_tokens[gen.pos] = gen.token;
   // Prefill is indexed by the ABSOLUTE position: gen.pos rewinds on every slide
   // and would send us back into prompt replay mid-reply (re-emitting the prompt
   // tail forever). gen.abspos is monotone, and equals gen.pos until the first
   // slide - which can only happen once prefill is over.
   if (gen.abspos < gen.n_prompt - 1) {
+    // Next token is known: skip the output layer.
+    llm_prefill_at(&transformer, gen.token, gen.pos, gen.abspos);
     gen.next = gen.prompt_tokens[gen.abspos + 1];
   } else {
+    float* logits = llm_forward_at(&transformer, gen.token, gen.pos, gen.abspos);
     gen.next = llm_sample(&sampler, logits);
     gen.gen_steps++;
     bool is_eos = (tokenizer.style == ARCH_GPTNEO)
                       ? (gen.next == tokenizer.eos_id)
                       : (gen.next == 1 || gen.next == 2);
     if (is_eos) {
-      finishReply();
+      finishReply(false, true);
       return;
     }
     char scratch[32];
@@ -461,6 +538,116 @@ static void stepGeneration() {
   gen.abspos++;   // absolute position keeps climbing (clamped to seq_len in forward)
 }
 
+// ---------- Sensor events and mood ----------
+static pet::EventDetector events;
+static bool show_events = true;   // /events
+
+static pet::Pack       pack;      // compiled in from packs/newborn/pack.json
+static pet::MoodEngine mood;
+static bool pack_ok = false;
+static char pack_error[96] = "";
+
+struct SerialDiag : pet::PackDiag {
+  int errors = 0;
+  void error(const char* path, const char* msg, int line, int col) override {
+    if (!errors++) snprintf(pack_error, sizeof pack_error, "line %d: %s: %s", line, path, msg);
+    printf("[pack] pack.json:%d:%d: error: %s: %s\n", line, col, path, msg);
+  }
+  void warning(const char* path, const char* msg, int line, int col) override {
+    printf("[pack] pack.json:%d:%d: warning: %s: %s\n", line, col, path, msg);
+  }
+};
+
+static void loadPack() {
+  size_t n = 0;
+  const char* text = hal_pack_json(&n);
+  SerialDiag d;
+  pack_ok = n && pet::packParse(text, n, &pack, &d) == 0;
+  if (!pack_ok) {
+    if (!n) snprintf(pack_error, sizeof pack_error, "pack.json not found");
+    pet::packMinimal(&pack);
+  }
+  mood.begin(&pack, millis(), esp_random());
+  printf("[pack] %s %s%s: %d drives, %d moods, %d reactions; mood %s\n", pack.name,
+         pack.version, pack_ok ? "" : " (pack.json invalid)", pack.n_drives, pack.n_moods,
+         pack.n_reactions, mood.moodName());
+}
+
+// Event speech waits for the model and an empty input line, then goes stale.
+static constexpr uint32_t SPEAK_WAIT_MS   = 4000;
+static constexpr int      EVENT_REPLY_MAX = 24;    // tokens
+static bool        speak_pending = false;
+static uint32_t    speak_t = 0;
+static constexpr uint32_t SPEAK_SETTLE_MS = 700;   // hands off this long first
+static std::string speak_event;
+
+static void moodStatus() {
+  if (!show_events || state != ST_CHAT || gen.active) return;
+  ui.statusf("mood: %s  (%s face)", mood.moodName(), pet::faceName(mood.face(millis())));
+}
+
+static void petChirp(pet::Chirp c) {
+  if (c != pet::Chirp::None) printf("[pet] chirp %s\n", pet::chirpName(c));
+}
+
+static void drainEvents() {
+  pet::Event e;
+  while (events.poll(&e)) {
+    hal_trace_line("E,%lu,%s,%u", (unsigned long)e.t_ms, pet::evName(e.type), e.arg);
+    int before = mood.mood();
+    pet::Response r = mood.onEvent(e, e.t_ms);
+    printf("[pet] %lu %s %u -> %s%s (%s)\n", (unsigned long)e.t_ms, pet::evName(e.type), e.arg,
+           mood.moodName(), before != mood.mood() ? " (changed)" : "",
+           events.held() ? "held" : "resting");
+    petChirp(r.chirp);
+    if (r.speak) {
+      speak_pending = true;
+      speak_t = e.t_ms;
+    }
+    // A later event during the wait (shaken after picked_up) is the topic.
+    if (r.speak || (speak_pending && r.matched)) speak_event = pet::evName(e.type);
+    if (show_events && state == ST_CHAT && !gen.active) {
+      char ev[32];
+      if (e.arg) snprintf(ev, sizeof ev, "%s %u", pet::evName(e.type), e.arg);
+      else       snprintf(ev, sizeof ev, "%s", pet::evName(e.type));
+      ui.statusf("%s -> %s  (%s, %s)", ev, mood.moodName(),
+                 pet::faceName(mood.face(e.t_ms)), events.held() ? "held" : "resting");
+    }
+  }
+}
+
+static bool chatModel() {
+  return settings.mode == M_CHAT && tokenizer.style == ARCH_GPTNEO;
+}
+
+static std::string currentTag() {
+  char tag[40];
+  mood.promptTag(tag, sizeof tag, millis(), true);
+  return tag;
+}
+
+static void speakPending() {
+  if (!speak_pending || gen.active || state != ST_CHAT) return;
+  uint32_t now = millis();
+  // Generating slows IMU sampling to a few Hz; wait so a shake isn't missed.
+  if (events.msSinceHandled(now) < SPEAK_SETTLE_MS) { speak_t = now; return; }
+  if (now - speak_t > SPEAK_WAIT_MS || !chatModel()) { speak_pending = false; return; }
+  if (!ui.inputEmpty()) return;
+  speak_pending = false;
+  std::string tag = currentTag();
+  printf("[pet] speaks: \"Bot%s:\"\n", tag.c_str());
+  ui.appendEvent(speak_event);
+  beginGeneration("", tag, EVENT_REPLY_MAX);
+}
+
+static void tickMood() {
+  if (mood.tick(millis())) {
+    printf("[pet] mood %s\n", mood.moodName());
+    moodStatus();
+  }
+  petChirp(mood.takeChirp());
+}
+
 static void setup() {
   auto cfg = M5.config();
   M5.begin(cfg);
@@ -469,12 +656,19 @@ static void setup() {
 
   ui.status("TinyStories booting...");
   initModel();
+  hal_begin();
+  {
+    HalCaps c = hal_caps();
+    printf("[hal] imu=%d mic=%d battery=%d\n", c.imu, c.mic, c.battery);
+  }
+  loadPack();
 
   ui.ready();
   ui.statusf("%s  T=%.1f  /new resets  [tab] settings",
              transformer.config.arch != ARCH_GPTNEO ? "TinyLLama-v0" :
              transformer.config.dim > 128 ? "TinyTalk-2 8M" : "TinyTalk-2 3M",
              settings.temp);
+  if (!pack_ok) ui.statusf("pack error, %s", pack_error);
   state = ST_CHAT;
 }
 
@@ -482,6 +676,10 @@ static void loop() {
   M5.update();
   Keyboard.updateKeyList();
   Keyboard.updateKeysState();
+  hal_poll(millis(), events, gen.active);
+  drainEvents();
+  tickMood();
+  speakPending();
 
   if (state == ST_SETTINGS) {
     if (Keyboard.isChange() && Keyboard.isPressed()) {
@@ -527,14 +725,62 @@ static void loop() {
     } else {
       for (char c : st.word) ui.onChar(c);
       if (st.del)   ui.onBackspace();
+      if (!st.word.empty() || st.del) {
+        events.keyPressed(millis());
+        hal_trace_line("K,%lu", (unsigned long)millis());
+      }
       if (st.enter) {
         std::string prompt = ui.takeInput();
         if (prompt == "/new") {
           historyClear();
           ui.statusf("new conversation  [tab] settings");
+        } else if (prompt == "/mem") {
+          // Internal SRAM; "low" is the minimum since boot.
+          const int caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+          unsigned fr = heap_caps_get_free_size(caps) / 1024;
+          unsigned bl = heap_caps_get_largest_free_block(caps) / 1024;
+          unsigned lo = heap_caps_get_minimum_free_size(caps) / 1024;
+          unsigned dm = heap_caps_get_free_size(MALLOC_CAP_DMA) / 1024;
+          ui.statusf("free %uK blk %uK low %uK dma %uK", fr, bl, lo, dm);
+          printf("[mem] free %u KB, largest block %u KB, min-ever %u KB, DMA-capable %u KB\n",
+                 fr, bl, lo, dm);
+        } else if (prompt == "/events") {
+          show_events = !show_events;
+          ui.statusf("event readout %s", show_events ? "on" : "off");
+        } else if (prompt == "/trace") {
+          hal_set_trace(!hal_trace());
+          ui.statusf("serial trace %s", hal_trace() ? "on (CSV)" : "off");
+        } else if (prompt == "/hal") {
+          HalStats h = hal_stats();
+          ui.statusf("imu %.2fms poll %.2fms mic %d..%d", h.imu_us / 1000, h.poll_us / 1000,
+                     h.mic_min, h.mic_max);
+          printf("[hal] imu %.0f us, poll %.0f us, battery %.0f us | mic block %lu: "
+                 "min %d max %d mean %d\n", h.imu_us, h.poll_us, h.batt_us,
+                 (unsigned long)h.mic_blocks, h.mic_min, h.mic_max, h.mic_mean);
+        } else if (prompt == "/mood") {
+          char drv[64];
+          int o = 0;
+          for (int i = 0; i < pack.n_drives && o < (int)sizeof drv - 8; i++)
+            o += snprintf(drv + o, sizeof drv - o, " %.3s%.2f", pack.drives[i].name, mood.drive(i));
+          ui.statusf("%s:%s", mood.moodName(), drv);
+          printf("[pet] mood %s, face %s |", mood.moodName(), pet::faceName(mood.face(millis())));
+          for (int i = 0; i < pack.n_drives; i++) printf(" %s=%.3f", pack.drives[i].name, mood.drive(i));
+          printf("\n");
+        } else if (prompt == "/pack") {
+          if (pack_ok) ui.statusf("%s %s (%s)", pack.name, pack.version, pack.license);
+          else         ui.statusf("pack error, %s", pack_error);
+        } else if (prompt == "/sensors") {
+          HalCaps c = hal_caps();
+          ui.statusf("imu %d mic %d bat %d  %s tilt %.0f floor %.0fdB", c.imu, c.mic,
+                     c.battery, events.held() ? "held" : "rest", events.tiltDeg(),
+                     events.noiseFloorDb());
         } else if (prompt.length()) {
+          events.typedMessage(millis());
+          hal_trace_line("T,%lu", (unsigned long)millis());
+          drainEvents();
+          speak_pending = false;
           ui.appendUser(prompt);
-          beginGeneration(prompt);
+          beginGeneration(prompt, chatModel() ? currentTag() : std::string());
         }
       }
     }

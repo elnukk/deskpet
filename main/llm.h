@@ -139,6 +139,12 @@ float* llm_forward(Transformer* t, int token, int pos);
 // pos for both. (LLaMA/RoPE ignores abspos and rotates on write_slot.)
 float* llm_forward_at(Transformer* t, int token, int write_slot, int abspos);
 
+// Prompt prefill: same as llm_forward_at but stops once this position's K/V
+// are in the cache, skipping the final norm and the vocab-wide classifier
+// matmul (~1/3 of the per-token flash read for the 8M model). Use it for every
+// prompt token except the last; t->state.logits is left untouched.
+void   llm_prefill_at(Transformer* t, int token, int write_slot, int abspos);
+
 // Sliding-window KV eviction (GPT-Neo int4 cache only). Keeps slots
 // [0, keep_head) pinned — a prefix, which the caller sizes and which is NOT
 // necessarily the whole prompt; where that band lands decides what the model

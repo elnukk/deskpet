@@ -1,0 +1,108 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "pack.schema.json",
+  "title": "Cardputer pet behavior pack (schema 1)",
+  "description": "Editor help only. tools/validate-pack is the authority: it runs the firmware's own parser and also checks things a schema can't (one model token per word, mood order).",
+  "type": "object",
+  "required": ["schema", "id", "name", "version", "license", "drives", "moods"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string" },
+    "schema": { "const": 1 },
+    "id": { "type": "string", "pattern": "^[a-z0-9_-]{1,15}$" },
+    "name": { "type": "string", "minLength": 1, "maxLength": 47 },
+    "version": { "type": "string", "minLength": 1, "maxLength": 15 },
+    "description": { "type": "string" },
+    "authors": { "type": "array", "items": { "type": "string" } },
+    "license": {
+      "type": "string",
+      "description": "Packs in this repository are MIT or CC0-1.0.",
+      "anyOf": [{ "enum": ["MIT", "CC0-1.0"] }, { "type": "string", "minLength": 1, "maxLength": 47 }]
+    },
+    "training_data": {
+      "description": "Only for packs that ship training data. Both fields are required.",
+      "type": "object",
+      "required": ["license", "provenance"],
+      "additionalProperties": false,
+      "properties": {
+        "license": { "type": "string", "minLength": 1, "maxLength": 47 },
+        "provenance": { "type": "string", "minLength": 1, "maxLength": 95,
+                        "description": "Where the data came from, e.g. 'written by the pack author'." }
+      }
+    },
+    "settings": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mood_min_s": { "type": "number", "minimum": 0, "maximum": 600, "default": 3,
+                        "description": "A mood reached by drift stays at least this long." },
+        "speak_cooldown_s": { "type": "number", "minimum": 0, "maximum": 3600, "default": 20 },
+        "event_word_s": { "type": "number", "minimum": 0, "maximum": 600, "default": 30,
+                          "description": "How long an event word stays available for the prompt." }
+      }
+    },
+    "drives": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 8,
+      "propertyNames": { "pattern": "^[a-z0-9_-]{1,15}$" },
+      "additionalProperties": {
+        "type": "object",
+        "required": ["baseline"],
+        "additionalProperties": false,
+        "properties": {
+          "start": { "type": "number", "minimum": 0, "maximum": 1 },
+          "baseline": { "type": "number", "minimum": 0, "maximum": 1 },
+          "half_life_s": { "type": "number", "minimum": 0, "maximum": 604800,
+                           "description": "Time to drift halfway back to baseline. 0 = never." }
+        }
+      }
+    },
+    "moods": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 16,
+      "description": "First match wins. The last mood must have no 'when'.",
+      "items": {
+        "type": "object",
+        "required": ["name", "face"],
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string", "pattern": "^[a-z]{1,15}$" },
+          "face": { "$ref": "#/$defs/face" },
+          "chirp": { "$ref": "#/$defs/chirp" },
+          "when": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "array", "minItems": 2, "maxItems": 2,
+              "items": { "type": "number", "minimum": 0, "maximum": 1 }
+            }
+          }
+        }
+      }
+    },
+    "reactions": {
+      "type": "object",
+      "maxProperties": 32,
+      "propertyNames": {
+        "pattern": "^(picked_up|put_down|tilted|shaken|bumped|loud_noise|clap|key_pressed|typed_message|(still_for|quiet_for|low_battery|user_returned)(:[0-9]+)?)$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "drives": { "type": "object", "additionalProperties": { "type": "number", "minimum": -1, "maximum": 1 } },
+          "face": { "$ref": "#/$defs/face" },
+          "face_s": { "type": "number", "minimum": 0, "maximum": 30, "default": 1.5 },
+          "chirp": { "$ref": "#/$defs/chirp" },
+          "word": { "type": "string", "pattern": "^[a-z]{1,15}$" },
+          "speak": { "type": "number", "minimum": 0, "maximum": 1 }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "face": { "enum": ["neutral", "happy", "sad", "sleepy", "surprised", "angry", "curious", "love", "dizzy", "scared"] },
+    "chirp": { "enum": ["none", "hmm", "happy", "sad", "surprised", "sleepy", "question", "alarm", "purr"] }
+  }
+}
